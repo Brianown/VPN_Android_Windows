@@ -59,6 +59,91 @@ namespace LiteTunnel
             Directory.CreateDirectory(ProfilesDir);
         }
 
+        /// <summary>
+        /// 读取配置文件文本：优先严格 UTF-8，失败时按 GBK 解码；
+        /// 并自动修复两类历史损坏：
+        /// 1) “UTF-8 内容被当作 GBK 读取后再写成 UTF-8”造成的中文乱码；
+        /// 2) 注释行之间被吞掉的换行（如 “# ServerType = 服务器# ProbePort = 8443”）。
+        /// </summary>
+        public static string ReadText(string path)
+        {
+            byte[] bytes = File.ReadAllBytes(path);
+            string text;
+            try
+            {
+                text = new UTF8Encoding(false, true).GetString(bytes);
+            }
+            catch (DecoderFallbackException)
+            {
+                text = Encoding.GetEncoding(936).GetString(bytes);
+            }
+            return RepairText(text);
+        }
+
+        private static readonly Regex MergedCommentRegex =
+            new Regex(@"(?<=\S)#\s*(Name|ServerIP|Location|ServerType|ProbePort|StatsURL|StatsToken)\s*=");
+
+        /// <summary>修复乱码与被吞掉的换行；没有损坏时原样返回。</summary>
+        public static string RepairText(string text)
+        {
+            if (string.IsNullOrEmpty(text))
+                return text;
+            string[] lines = text.Replace("\r\n", "\n").Split('\n');
+            StringBuilder builder = new StringBuilder();
+            for (int i = 0; i < lines.Length; i++)
+            {
+                if (i > 0)
+                    builder.Append("\r\n");
+                builder.Append(RepairLine(lines[i]));
+            }
+            return builder.ToString();
+        }
+
+        private static string RepairLine(string line)
+        {
+            // 修复被吞掉的换行：“…# ServerType = 服务器# ProbePort = 8443”拆成两行。
+            if (line.StartsWith("#"))
+                line = MergedCommentRegex.Replace(line, "\r\n# $1 =");
+
+            // 修复双重编码乱码：把字符串按 GBK 编回字节，再按 UTF-8 解码。
+            string repaired;
+            if (TryUnmojibake(line, out repaired))
+                return repaired;
+            return line;
+        }
+
+        private static bool TryUnmojibake(string line, out string repaired)
+        {
+            repaired = line;
+            if (string.IsNullOrEmpty(line))
+                return false;
+            bool hasCjk = false;
+            foreach (char c in line)
+            {
+                if (c >= 0x2E80 && c <= 0x9FFF)
+                {
+                    hasCjk = true;
+                    break;
+                }
+            }
+            if (!hasCjk)
+                return false;
+            try
+            {
+                byte[] gbk = Encoding.GetEncoding(936).GetBytes(line);
+                string candidate = new UTF8Encoding(false, true).GetString(gbk);
+                if (candidate != line && candidate.IndexOf('\uFFFD') < 0)
+                {
+                    repaired = candidate;
+                    return true;
+                }
+            }
+            catch (Exception)
+            {
+            }
+            return false;
+        }
+
         public static List<ProfileInfo> Load()
         {
             List<ProfileInfo> result = new List<ProfileInfo>();
@@ -77,7 +162,7 @@ namespace LiteTunnel
             {
                 try
                 {
-                    string text = File.ReadAllText(file, Encoding.UTF8);
+                    string text = ReadText(file);
                     string display = GetDisplayName(text);
                     if (string.IsNullOrEmpty(display))
                         display = Path.GetFileNameWithoutExtension(file);
@@ -106,7 +191,7 @@ namespace LiteTunnel
             string text;
             try
             {
-                text = File.ReadAllText(sourcePath, Encoding.UTF8);
+                text = ReadText(sourcePath);
             }
             catch (Exception ex)
             {

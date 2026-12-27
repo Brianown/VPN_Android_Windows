@@ -126,6 +126,9 @@ qrencode -t ANSIUTF8 'vless://...'
 - 定期升级 Xray，关注官方安全公告；
 - 如果 443 被重点照顾，可以尝试其它 TCP 端口，但 443 通常最不显眼；
 - Hysteria2（QUIC/UDP）速度快但同样可能被 UDP 干扰，可作为备选。
+  注意：若同一台服务器同时跑 WireGuard，建议 WireGuard 用 **443/UDP**、
+  Hysteria2 用其它 UDP 端口（如 **8443**），避免端口冲突；
+  运营商按源端口过滤入站 UDP 时，443/UDP 通常最容易通。
 
 ## 合规提醒
 

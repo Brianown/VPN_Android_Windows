@@ -319,6 +319,67 @@ namespace LiteTunnel
             return result;
         }
 
+        /// <summary>
+        /// 读取隧道服务命令行（注册表 ImagePath）中的配置文件路径。
+        /// 用于判断该隧道是全局代理还是智能分流，无论它由本程序还是手动启动。
+        /// 返回空串表示读取失败。
+        /// </summary>
+        public static string GetTunnelConfigPath(string tunnelName)
+        {
+            try
+            {
+                using (Microsoft.Win32.RegistryKey key = Microsoft.Win32.Registry.LocalMachine
+                    .OpenSubKey(@"SYSTEM\CurrentControlSet\Services\" + ServicePrefix + tunnelName))
+                {
+                    if (key == null)
+                        return string.Empty;
+                    object image = key.GetValue("ImagePath");
+                    string imagePath = image == null ? string.Empty : image.ToString();
+                    if (string.IsNullOrEmpty(imagePath))
+                        return string.Empty;
+
+                    // ImagePath 形如:
+                    //   "C:\Program Files\WireGuard\wireguard.exe" /tunnelservice C:\...\smart\client1.conf
+                    // 按引号/空白拆分 token，取以 .conf 结尾的那个（即配置文件路径）。
+                    List<string> tokens = new List<string>();
+                    int i = 0;
+                    while (i < imagePath.Length)
+                    {
+                        while (i < imagePath.Length && char.IsWhiteSpace(imagePath[i]))
+                            i++;
+                        if (i >= imagePath.Length)
+                            break;
+                        if (imagePath[i] == '"')
+                        {
+                            int start = i + 1;
+                            int end = imagePath.IndexOf('"', start);
+                            if (end < 0)
+                                end = imagePath.Length;
+                            tokens.Add(imagePath.Substring(start, end - start));
+                            i = end + 1;
+                        }
+                        else
+                        {
+                            int start = i;
+                            while (i < imagePath.Length && !char.IsWhiteSpace(imagePath[i]))
+                                i++;
+                            tokens.Add(imagePath.Substring(start, i - start));
+                        }
+                    }
+                    foreach (string token in tokens)
+                    {
+                        if (token.EndsWith(".conf", StringComparison.OrdinalIgnoreCase))
+                            return token;
+                    }
+                    return string.Empty;
+                }
+            }
+            catch (Exception)
+            {
+                return string.Empty;
+            }
+        }
+
         public static bool IsTunnelRunning(string tunnelName)
         {
             try
@@ -386,6 +447,40 @@ namespace LiteTunnel
             catch (Exception ex)
             {
                 return "读取诊断失败：" + ex.Message;
+            }
+        }
+
+        /// <summary>读取隧道最近一次握手时间（Unix 秒）。0=从未握手，-1=读取失败。</summary>
+        public static long GetLatestHandshake(string tunnelName)
+        {
+            try
+            {
+                string exe = FindWireGuardExe();
+                if (exe == null) return -1;
+                string wg = Path.Combine(Path.GetDirectoryName(exe), "wg.exe");
+                if (!File.Exists(wg)) return -1;
+
+                string output;
+                Run(wg, "show " + tunnelName + " latest-handshakes", 5000, out output);
+                long best = 0;
+                if (output != null)
+                {
+                    foreach (string line in output.Split('\n'))
+                    {
+                        string t = line.Trim();
+                        if (t.Length == 0) continue;
+                        int tab = t.LastIndexOf('\t');
+                        if (tab < 0) continue;
+                        long v;
+                        if (long.TryParse(t.Substring(tab + 1).Trim(), out v) && v > best)
+                            best = v;
+                    }
+                }
+                return best;
+            }
+            catch
+            {
+                return -1;
             }
         }
 

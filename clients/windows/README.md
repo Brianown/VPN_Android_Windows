@@ -1,4 +1,4 @@
-﻿# 轻隧 Windows 客户端
+# 轻隧 Windows 客户端
 
 基于 .NET Framework 4.8 的 WinForms 单文件客户端。隧道由官方开源的
 [WireGuard for Windows](https://www.wireguard.com/install/) 提供，本程序负责导入配置、
@@ -7,8 +7,8 @@
 ## 运行要求
 
 - Windows 10 / 11（自带 .NET Framework 4.8）
-- 首次连接时如果未安装 WireGuard for Windows，会优先从 GitHub 下载官方 MSI 静默安装；失败后再尝试 winget
 - 管理员权限（UAC 提示）
+- 启动时如果未安装 WireGuard for Windows，自动使用内嵌的官方 MSI 静默安装，无需手动操作
 
 ## 构建
 
