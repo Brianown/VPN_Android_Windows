@@ -20,6 +20,7 @@ namespace LiteTunnel
         private static readonly Color Line = Color.FromArgb(226, 232, 240);
         private static readonly Color Canvas = Color.FromArgb(241, 245, 249);
         private static readonly Color Success = Color.FromArgb(34, 197, 94);
+        private static readonly Color Warning = Color.FromArgb(245, 158, 11);
 
         private ListView profileList;
         private Label emptyLabel;
@@ -46,16 +47,24 @@ namespace LiteTunnel
         private ContextMenuStrip trayMenu;
         private bool allowExit;
         private bool trayHintShown;
+        private string activeTunnelName;
+        private const int ActionColumnIndex = 4;
 
         private List<ProfileInfo> profiles = new List<ProfileInfo>();
         private bool busy;
         private Color statusDotColor = Muted;
+        private string handshakeCacheTunnel;
+        private long handshakeCacheValue;
+        private long handshakeCacheAtMs;
 
         public MainForm()
         {
             BuildUi();
             LoadProfiles(null);
             RefreshState();
+            // 启动时若本机没有安装 WireGuard，自动使用内置安装包安装，无需手动操作。
+            if (!WireGuardManager.IsInstalled)
+                AutoInstallWireGuardAtStartup();
         }
 
         private void BuildUi()
@@ -112,13 +121,7 @@ namespace LiteTunnel
         private void InitializeTray()
         {
             trayMenu = new ContextMenuStrip();
-            ToolStripMenuItem showItem = new ToolStripMenuItem("显示主界面");
-            showItem.Click += delegate { ShowFromTray(); };
-            ToolStripMenuItem exitItem = new ToolStripMenuItem("退出 LiteTunnel");
-            exitItem.Click += delegate { ExitApplication(); };
-            trayMenu.Items.Add(showItem);
-            trayMenu.Items.Add(new ToolStripSeparator());
-            trayMenu.Items.Add(exitItem);
+            trayMenu.Opening += delegate { RebuildTrayMenu(); };
 
             trayIcon = new NotifyIcon();
             trayIcon.Icon = Icon ?? SystemIcons.Application;
@@ -126,6 +129,49 @@ namespace LiteTunnel
             trayIcon.ContextMenuStrip = trayMenu;
             trayIcon.Visible = true;
             trayIcon.DoubleClick += delegate { ShowFromTray(); };
+        }
+
+        /// <summary>托盘右键菜单：列出所有节点，可直接点击连接/断开；另含显示主界面与退出。</summary>
+        private void RebuildTrayMenu()
+        {
+            trayMenu.Items.Clear();
+
+            ToolStripMenuItem showItem = new ToolStripMenuItem("显示主界面");
+            showItem.Click += delegate { ShowFromTray(); };
+            trayMenu.Items.Add(showItem);
+
+            if (profiles.Count > 0)
+            {
+                trayMenu.Items.Add(new ToolStripSeparator());
+                string running = FindActiveTunnelName();
+                foreach (ProfileInfo profile in profiles)
+                {
+                    bool isRunning = running != null
+                        && string.Equals(running, profile.TunnelName, StringComparison.OrdinalIgnoreCase);
+                    ToolStripMenuItem item = new ToolStripMenuItem(
+                        profile.DisplayName + (isRunning ? "（连接中）" : ""));
+                    item.Tag = profile;
+                    item.Click += delegate(object sender, EventArgs e)
+                    {
+                        ToolStripMenuItem clicked = sender as ToolStripMenuItem;
+                        ProfileInfo target = clicked != null ? clicked.Tag as ProfileInfo : null;
+                        ToggleConnectionFor(target);
+                    };
+                    trayMenu.Items.Add(item);
+                }
+                if (running != null)
+                {
+                    trayMenu.Items.Add(new ToolStripSeparator());
+                    ToolStripMenuItem stopItem = new ToolStripMenuItem("断开当前连接（" + running + "）");
+                    stopItem.Click += delegate { ToggleConnectionFor(null); };
+                    trayMenu.Items.Add(stopItem);
+                }
+            }
+
+            trayMenu.Items.Add(new ToolStripSeparator());
+            ToolStripMenuItem exitItem = new ToolStripMenuItem("退出 LiteTunnel");
+            exitItem.Click += delegate { ExitApplication(); };
+            trayMenu.Items.Add(exitItem);
         }
 
         private void HideToTray()
@@ -369,7 +415,7 @@ namespace LiteTunnel
             profileList.View = View.Details;
             profileList.FullRowSelect = true;
             profileList.HideSelection = false;
-            profileList.MultiSelect = false;
+            profileList.MultiSelect = true;
             profileList.HeaderStyle = ColumnHeaderStyle.Nonclickable;
             profileList.BorderStyle = BorderStyle.FixedSingle;
             profileList.BackColor = Color.White;
@@ -379,10 +425,14 @@ namespace LiteTunnel
             profileList.Columns.Add("服务器 IP", 180, HorizontalAlignment.Left);
             profileList.Columns.Add("位置 / 类型", 250, HorizontalAlignment.Left);
             profileList.Columns.Add("延迟", 90, HorizontalAlignment.Left);
-            profileList.Columns.Add("状态", 100, HorizontalAlignment.Left);
+            profileList.Columns.Add("操作", 96, HorizontalAlignment.Left);
             profileList.SelectedIndexChanged += delegate { RefreshState(); };
             profileList.DoubleClick += delegate { ToggleConnection(); };
             profileList.Resize += delegate { AdjustColumns(); };
+            profileList.DrawSubItem += ProfileListDrawSubItem;
+            profileList.MouseClick += ProfileListMouseClick;
+            profileList.MouseMove += ProfileListMouseMove;
+            profileList.KeyDown += ProfileListKeyDown;
             listPanel.Controls.Add(profileList);
 
             emptyLabel = new Label();
@@ -447,16 +497,41 @@ namespace LiteTunnel
             bool selectedRunning = selected != null && running != null
                 && string.Equals(running, selected.TunnelName, StringComparison.OrdinalIgnoreCase);
 
+            bool handshakeAlive = false;
+            if (running != null)
+            {
+                long hs = GetCachedHandshake(running);
+                handshakeAlive = hs > 0
+                    && DateTimeOffset.UtcNow.ToUnixTimeSeconds() - hs <= 180;
+            }
+
             if (selectedRunning)
             {
-                statusTitle.Text = "已连接";
-                statusSubtitle.Text = selected.DisplayName + " · " + selected.Endpoint
-                    + " · " + (runningSmartMode ? "智能分流" : "全局代理");
+                if (handshakeAlive)
+                {
+                    statusTitle.Text = "已连接";
+                    statusSubtitle.Text = selected.DisplayName + " · " + selected.Endpoint
+                        + " · " + (ResolveRunningMode(running) ? "智能分流" : "全局代理");
+                }
+                else
+                {
+                    statusTitle.Text = "已连接（握手中断）";
+                    statusSubtitle.Text = selected.DisplayName + " · " + selected.Endpoint
+                        + " · 隧道运行中但握手超时，可能无法访问网络";
+                }
             }
             else if (running != null)
             {
-                statusTitle.Text = "已连接";
-                statusSubtitle.Text = "隧道 " + running + " 正在运行（不是当前选中的节点）";
+                if (handshakeAlive)
+                {
+                    statusTitle.Text = "已连接";
+                    statusSubtitle.Text = "隧道 " + running + " 正在运行（不是当前选中的节点）";
+                }
+                else
+                {
+                    statusTitle.Text = "已连接（握手中断）";
+                    statusSubtitle.Text = "隧道 " + running + " 运行中但握手超时";
+                }
             }
             else
             {
@@ -469,7 +544,7 @@ namespace LiteTunnel
                     statusSubtitle.Text = profiles.Count == 0 ? "导入配置后即可连接" : "选择一个节点开始";
             }
 
-            statusDotColor = running != null ? Success : Muted;
+            statusDotColor = running != null ? (handshakeAlive ? Success : Warning) : Muted;
             statusDot.Invalidate();
 
             if (running != null)
@@ -500,7 +575,7 @@ namespace LiteTunnel
             else
             {
                 footerLabel.ForeColor = Color.FromArgb(185, 28, 28);
-                footerLabel.Text = "WireGuard 未安装 · 请先安装后再连接";
+                footerLabel.Text = "WireGuard 未安装 · 启动时自动安装";
             }
 
             bool showDisconnect = running != null
@@ -508,16 +583,26 @@ namespace LiteTunnel
             connectButton.Text = showDisconnect ? "断开连接" : "连接";
             connectButton.Enabled = !busy && installed && (selected != null || running != null);
             connectButton.BackColor = Brand;
-            deleteButton.Enabled = !busy && selected != null;
+            deleteButton.Enabled = !busy && profileList.SelectedItems.Count > 0;
 
-            for (int i = 0; i < profileList.Items.Count; i++)
+            // 行内“连接/断开”按钮根据运行状态重绘。
+            activeTunnelName = running;
+            profileList.Invalidate();
+
+            if (trayIcon != null)
             {
-                ListViewItem item = profileList.Items[i];
-                ProfileInfo profile = item.Tag as ProfileInfo;
-                bool isRunning = profile != null && running != null
-                    && string.Equals(profile.TunnelName, running, StringComparison.OrdinalIgnoreCase);
-                item.SubItems[4].Text = isRunning ? "运行中" : "已停止";
-                item.SubItems[4].ForeColor = isRunning ? Color.FromArgb(22, 163, 74) : Muted;
+                string tip = running != null
+                    ? "轻隧 LiteTunnel：" + running + " 已连接"
+                    : "轻隧 LiteTunnel：未连接";
+                if (tip.Length > 63)
+                    tip = tip.Substring(0, 63);
+                try
+                {
+                    trayIcon.Text = tip;
+                }
+                catch (Exception)
+                {
+                }
             }
         }
 
@@ -526,6 +611,132 @@ namespace LiteTunnel
             if (profileList == null || profileList.SelectedItems.Count == 0)
                 return null;
             return profileList.SelectedItems[0].Tag as ProfileInfo;
+        }
+
+        private List<ProfileInfo> SelectedProfiles()
+        {
+            List<ProfileInfo> result = new List<ProfileInfo>();
+            if (profileList == null)
+                return result;
+            foreach (ListViewItem item in profileList.SelectedItems)
+            {
+                ProfileInfo profile = item.Tag as ProfileInfo;
+                if (profile != null)
+                    result.Add(profile);
+            }
+            return result;
+        }
+
+        private bool IsRunningProfile(ProfileInfo profile)
+        {
+            return profile != null && activeTunnelName != null
+                && string.Equals(activeTunnelName, profile.TunnelName, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>对指定节点执行连接/断开；profile 为 null 时断开当前连接。供列表按钮与托盘菜单使用。</summary>
+        private void ToggleConnectionFor(ProfileInfo profile)
+        {
+            if (busy)
+                return;
+            string running = FindActiveTunnelName();
+            if (running != null && (profile == null
+                || string.Equals(running, profile.TunnelName, StringComparison.OrdinalIgnoreCase)))
+            {
+                DisconnectAsync(running);
+                return;
+            }
+            if (profile == null)
+                return;
+            ConnectAsync(profile, running);
+        }
+
+        // ---------------------------------------------------------- 行内连接/断开按钮
+
+        private void ProfileListDrawSubItem(object sender, DrawListViewSubItemEventArgs e)
+        {
+            if (e.ColumnIndex != ActionColumnIndex || e.Item == null)
+            {
+                e.DrawText();
+                return;
+            }
+            ProfileInfo profile = e.Item.Tag as ProfileInfo;
+            if (profile == null)
+            {
+                e.DrawText();
+                return;
+            }
+
+            Rectangle cell = e.SubItem.Bounds;
+            Rectangle button = new Rectangle(cell.X + 8, cell.Y + 5, cell.Width - 16, cell.Height - 10);
+            if (button.Width < 24 || button.Height < 12)
+            {
+                e.DrawText();
+                return;
+            }
+
+            bool isRunning = IsRunningProfile(profile);
+            Color fill = isRunning ? Color.FromArgb(220, 38, 38) : Brand;
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            using (GraphicsPath path = RoundedRect(button, 7))
+            using (SolidBrush brush = new SolidBrush(fill))
+            {
+                e.Graphics.FillPath(brush, path);
+            }
+            using (Font font = new Font("Microsoft YaHei UI", 8.25F, FontStyle.Bold))
+            {
+                TextRenderer.DrawText(e.Graphics, isRunning ? "断开" : "连接", font,
+                    button, Color.White,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter
+                    | TextFormatFlags.SingleLine);
+            }
+        }
+
+        private ListViewItem ItemAtActionButton(Point location)
+        {
+            if (profileList == null || profileList.Columns.Count <= ActionColumnIndex)
+                return null;
+            int actionWidth = profileList.Columns[ActionColumnIndex].Width;
+            foreach (ListViewItem item in profileList.Items)
+            {
+                Rectangle bounds = item.Bounds;
+                if (!bounds.Contains(location))
+                    continue;
+                if (location.X >= bounds.Right - actionWidth + 6)
+                    return item;
+            }
+            return null;
+        }
+
+        private void ProfileListMouseClick(object sender, MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left || busy)
+                return;
+            ListViewItem item = ItemAtActionButton(e.Location);
+            if (item == null)
+                return;
+            ProfileInfo profile = item.Tag as ProfileInfo;
+            if (profile == null)
+                return;
+            ToggleConnectionFor(profile);
+        }
+
+        private void ProfileListMouseMove(object sender, MouseEventArgs e)
+        {
+            if (profileList == null)
+                return;
+            profileList.Cursor = ItemAtActionButton(e.Location) != null
+                ? Cursors.Hand : Cursors.Default;
+        }
+
+        private void ProfileListKeyDown(object sender, KeyEventArgs e)
+        {
+            // Ctrl+A 全选列表，便于批量删除。
+            if (e.Control && e.KeyCode == Keys.A)
+            {
+                foreach (ListViewItem item in profileList.Items)
+                    item.Selected = true;
+                e.Handled = true;
+            }
         }
 
         // ---------------------------------------------------------- 连接
@@ -568,6 +779,49 @@ namespace LiteTunnel
             return null;
         }
 
+        /// <summary>带 3 秒缓存的最近握手时间，避免频繁刷新时重复拉起 wg.exe。</summary>
+        private long GetCachedHandshake(string tunnelName)
+        {
+            long now = Environment.TickCount;
+            if (handshakeCacheTunnel != null
+                && string.Equals(handshakeCacheTunnel, tunnelName, StringComparison.OrdinalIgnoreCase)
+                && now - handshakeCacheAtMs < 3000)
+            {
+                return handshakeCacheValue;
+            }
+            long value = WireGuardManager.GetLatestHandshake(tunnelName);
+            handshakeCacheTunnel = tunnelName;
+            handshakeCacheValue = value;
+            handshakeCacheAtMs = now;
+            return value;
+        }
+
+        /// <summary>
+        /// 判断正在运行的隧道是智能分流还是全局代理。
+        /// 优先读取隧道服务命令行中的配置文件路径（位于 LiteTunnel\smart 目录 = 智能分流，
+        /// 位于 profiles 目录 = 全局代理），这样无论隧道由本程序还是手动启动都能正确显示；
+        /// 读取失败时回退到当前 SmartMode 偏好。
+        /// </summary>
+        private bool ResolveRunningMode(string tunnelName)
+        {
+            if (string.IsNullOrEmpty(tunnelName))
+                return AppSettings.SmartMode;
+            try
+            {
+                string path = WireGuardManager.GetTunnelConfigPath(tunnelName);
+                if (!string.IsNullOrEmpty(path))
+                {
+                    if (path.IndexOf("LiteTunnel\\smart", StringComparison.OrdinalIgnoreCase) >= 0)
+                        return true;
+                    return false;
+                }
+            }
+            catch (Exception)
+            {
+            }
+            return AppSettings.SmartMode;
+        }
+
         /// <summary>从服务端 VPN 内网 API 刷新当前客户端的月度流量。</summary>
         private void RefreshMonthlyStats()
         {
@@ -592,7 +846,7 @@ namespace LiteTunnel
             string configText;
             try
             {
-                configText = File.ReadAllText(profile.FilePath, Encoding.UTF8);
+                configText = ProfileStore.ReadText(profile.FilePath);
             }
             catch (Exception)
             {
@@ -681,7 +935,7 @@ namespace LiteTunnel
                 string configPath = profile.FilePath;
                 if (AppSettings.SmartMode)
                 {
-                    string original = File.ReadAllText(profile.FilePath, Encoding.UTF8);
+                    string original = ProfileStore.ReadText(profile.FilePath);
                     configPath = SmartRoute.BuildSmartConfig(profile, original);
                     Logger.Log("Smart config generated: " + configPath);
                 }
@@ -741,6 +995,65 @@ namespace LiteTunnel
             return true;
         }
 
+        /// <summary>启动时自动安装 WireGuard：使用内嵌的官方 MSI 静默安装，无需手动下载或操作。</summary>
+        private void AutoInstallWireGuardAtStartup()
+        {
+            bool ok = false;
+            string message = null;
+            using (Form dialog = new Form())
+            {
+                dialog.Text = "安装 WireGuard";
+                dialog.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dialog.StartPosition = FormStartPosition.CenterScreen;
+                dialog.ClientSize = new Size(460, 140);
+                dialog.MaximizeBox = false;
+                dialog.MinimizeBox = false;
+                dialog.ShowInTaskbar = false;
+                dialog.Font = Font;
+                dialog.BackColor = Color.White;
+
+                Label label = new Label();
+                label.AutoSize = false;
+                label.Size = new Size(420, 64);
+                label.Location = new Point(20, 16);
+                label.Text = "未检测到 WireGuard for Windows。\r\n"
+                    + "正在使用内置安装包自动安装，请稍候……";
+                dialog.Controls.Add(label);
+
+                ProgressBar progress = new ProgressBar();
+                progress.Style = ProgressBarStyle.Marquee;
+                progress.MarqueeAnimationSpeed = 60;
+                progress.Size = new Size(420, 18);
+                progress.Location = new Point(20, 92);
+                dialog.Controls.Add(progress);
+
+                System.Threading.Thread worker = new System.Threading.Thread(delegate()
+                {
+                    string installMessage;
+                    ok = WireGuardManager.InstallWireGuard(out installMessage);
+                    message = installMessage;
+                    try
+                    {
+                        dialog.BeginInvoke(new MethodInvoker(delegate { dialog.Close(); }));
+                    }
+                    catch (Exception)
+                    {
+                    }
+                });
+                worker.IsBackground = true;
+                worker.Start();
+                dialog.ShowDialog(this);
+            }
+            RefreshState();
+            if (!ok)
+            {
+                MessageBox.Show(this,
+                    "WireGuard 自动安装未成功。\r\n\r\n" + (message ?? string.Empty)
+                    + "\r\n可点击「连接」时再次尝试安装。",
+                    "安装失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        }
+
         private void DisconnectAsync(string tunnelName)
         {
             RunAsync("正在断开……", delegate
@@ -798,7 +1111,7 @@ namespace LiteTunnel
             openFolderButton.Enabled = !value;
             aboutButton.Enabled = !value;
             profileList.Enabled = !value;
-            deleteButton.Enabled = !value && SelectedProfile() != null;
+            deleteButton.Enabled = !value && SelectedProfiles().Count > 0;
             if (value)
             {
                 connectButton.Enabled = false;
@@ -819,7 +1132,7 @@ namespace LiteTunnel
                 string configText = string.Empty;
                 try
                 {
-                    configText = File.ReadAllText(profile.FilePath, Encoding.UTF8);
+                    configText = ProfileStore.ReadText(profile.FilePath);
                 }
                 catch (Exception)
                 {
@@ -1034,33 +1347,76 @@ namespace LiteTunnel
 
         private void DeleteProfile()
         {
-            ProfileInfo selected = SelectedProfile();
-            if (selected == null)
+            List<ProfileInfo> selectedList = SelectedProfiles();
+            if (selectedList.Count == 0)
                 return;
             string running = FindActiveTunnelName();
-            if (running != null && string.Equals(running, selected.TunnelName,
-                StringComparison.OrdinalIgnoreCase))
+            bool runningSelected = false;
+            foreach (ProfileInfo profile in selectedList)
             {
-                MessageBox.Show(this, "该节点正在连接中，请先断开连接再删除。",
-                    "无法删除", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return;
+                if (running != null && string.Equals(running, profile.TunnelName,
+                    StringComparison.OrdinalIgnoreCase))
+                {
+                    runningSelected = true;
+                    break;
+                }
             }
-            DialogResult result = MessageBox.Show(this,
-                "确定删除节点「" + selected.DisplayName + "」吗？\r\n\r\n对应的 .conf 文件会被删除。",
+
+            string confirmText;
+            if (selectedList.Count == 1)
+            {
+                confirmText = "确定删除节点「" + selectedList[0].DisplayName + "」吗？\r\n\r\n对应的 .conf 文件会被删除。";
+            }
+            else
+            {
+                confirmText = "确定删除选中的 " + selectedList.Count + " 个节点吗？\r\n\r\n对应的 .conf 文件会被删除。";
+            }
+            if (runningSelected)
+                confirmText += "\r\n正在连接的节点会先自动断开。";
+
+            DialogResult result = MessageBox.Show(this, confirmText,
                 "删除节点", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
             if (result != DialogResult.Yes)
                 return;
+
+            Cursor previous = Cursor;
+            Cursor = Cursors.WaitCursor;
+            List<string> errors = new List<string>();
             try
             {
-                File.Delete(selected.FilePath);
+                if (runningSelected)
+                {
+                    try
+                    {
+                        WireGuardManager.StopTunnel(running);
+                    }
+                    catch (Exception ex)
+                    {
+                        errors.Add("断开 " + running + "：" + ex.Message);
+                    }
+                }
+                foreach (ProfileInfo profile in selectedList)
+                {
+                    try
+                    {
+                        File.Delete(profile.FilePath);
+                    }
+                    catch (Exception ex)
+                    {
+                        errors.Add(profile.DisplayName + "：" + ex.Message);
+                    }
+                }
             }
-            catch (Exception ex)
+            finally
             {
-                MessageBox.Show(this, "删除失败：" + ex.Message, "删除节点",
-                    MessageBoxButtons.OK, MessageBoxIcon.Error);
-                return;
+                Cursor = previous;
             }
             LoadProfiles(null);
+            if (errors.Count > 0)
+            {
+                MessageBox.Show(this, string.Join("\r\n", errors.ToArray()), "部分删除失败",
+                    MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
         }
 
         private void OpenProfileFolder()
@@ -1156,7 +1512,7 @@ namespace LiteTunnel
                 string text;
                 try
                 {
-                    text = File.ReadAllText(profile.FilePath, Encoding.UTF8);
+                    text = ProfileStore.ReadText(profile.FilePath);
                 }
                 catch (Exception)
                 {
@@ -1249,13 +1605,13 @@ namespace LiteTunnel
                 return;
             int first = (int)(width * 0.22);
             int second = (int)(width * 0.22);
-            int third = (int)(width * 0.28);
+            int third = (int)(width * 0.26);
             int fourth = (int)(width * 0.12);
             profileList.Columns[0].Width = first;
             profileList.Columns[1].Width = second;
             profileList.Columns[2].Width = third;
             profileList.Columns[3].Width = fourth;
-            profileList.Columns[4].Width = Math.Max(70, width - first - second - third - fourth);
+            profileList.Columns[4].Width = Math.Max(96, width - first - second - third - fourth);
         }
 
         private static GraphicsPath RoundedRect(Rectangle bounds, int radius)
